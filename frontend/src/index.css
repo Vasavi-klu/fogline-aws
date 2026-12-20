@@ -1,0 +1,29 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: dark; }
+html, body, #root { min-height: 100%; }
+body { @apply bg-night text-ink font-sans antialiased; font-size: 15px; line-height: 1.55; }
+:focus-visible { outline: 2px solid #e8a838; outline-offset: 2px; }
+::selection { background: rgba(232, 168, 56, .35); }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
+
+@layer components {
+  .panel { @apply bg-asphalt border border-kerb rounded-panel; }
+  .panel-title { @apply font-display text-[1.25rem] font-semibold tracking-wide text-ink; }
+  .btn { @apply inline-flex items-center justify-center gap-2 rounded-panel border border-kerb bg-tarmac px-3.5 py-2 text-sm font-medium text-ink transition-colors hover:border-fogblue disabled:cursor-not-allowed disabled:opacity-40; min-height: 40px; }
+  .btn-primary { @apply border-lamp bg-lamp text-night hover:bg-gold hover:border-gold; }
+  .btn-ghost { @apply border-transparent bg-transparent hover:border-kerb; }
+  .btn-danger { @apply border-fog-very/60 text-fog-very hover:border-fog-very; }
+  .btn-lg { @apply px-5 py-3 text-base; min-height: 48px; }
+  .field { @apply w-full rounded-panel border border-kerb bg-night/60 px-3 py-2 text-ink placeholder:text-haze/60 focus:border-fogblue; min-height: 42px; }
+  .field[aria-invalid='true'] { @apply border-fog-very; }
+  .label { @apply mb-1 block text-sm text-haze; }
+  .chip { @apply inline-flex items-center gap-1 rounded-sm border px-1.5 py-0.5 text-xs font-medium; }
+  .link { @apply text-gold underline decoration-gold/40 underline-offset-4 hover:decoration-gold; }
+  .prose-fog p { @apply max-w-[62ch] text-haze; }
+}
+@keyframes drift { from { transform: translateX(-10px); } to { transform: translateX(10px); } }
+.fog-drift { animation: drift 14s ease-in-out infinite alternate; }
+.fog-drift-slow { animation: drift 26s ease-in-out infinite alternate-reverse; }

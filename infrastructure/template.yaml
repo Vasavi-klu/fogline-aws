@@ -1,0 +1,354 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  FogLine - agentic fog-disrupted highway co-pilot. Lambda (Python 3.12) + HTTP API + DynamoDB +
+  SNS + EventBridge (dead-man's switch) + CloudWatch. Region target: ap-south-1 (Mumbai).
+
+Parameters:
+  Stage:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, prod]
+  AllowedOrigins:
+    Type: CommaDelimitedList
+    Default: "http://localhost:5173"
+    Description: Browser origins allowed by CORS (add your Amplify URL after the frontend is deployed).
+  GooglePlacesApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Google Places API (New) key. Restrict it to the Places API in Google Cloud. Empty = stops report "unavailable".
+  BedrockModelId:
+    Type: String
+    Default: "global.amazon.nova-2-lite-v1:0"
+    Description: Bedrock model or inference-profile ID. Model access must be enabled in your account first.
+  AgentEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional. Email subscribed to the topic as a catch-all (you confirm via the email SNS sends).
+  EnableDeadmanTest:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Exposes POST /api/deadman-test (trip-token protected). Set to false for production use.
+  AdminKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Optional admin key for /api/deadman-test. Leave empty to rely on the trip token only.
+  HeartbeatIntervalSeconds:
+    Type: Number
+    Default: 30
+  HeartbeatExpirySeconds:
+    Type: Number
+    Default: 120
+  MonitorIntervalMinutes:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 60
+  AlertCooldownMinutes:
+    Type: Number
+    Default: 30
+  ReportFreshnessMinutes:
+    Type: Number
+    Default: 60
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  OneMinuteSchedule: !Equals [!Ref MonitorIntervalMinutes, 1]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [x86_64]
+    Timeout: 29
+    MemorySize: 1024
+    Tracing: PassThrough
+    Environment:
+      Variables:
+        APP_ENV: !Ref Stage
+        FOG_REPORTS_TABLE: !Ref FogReportsTable
+        ACTIVE_TRIPS_TABLE: !Ref ActiveTripsTable
+        TRIP_ALERTS_TABLE: !Ref TripAlertsTable
+        SNS_TOPIC_ARN: !Ref AlertTopic
+        ALLOWED_ORIGINS: !Join [",", !Ref AllowedOrigins]
+        GOOGLE_PLACES_API_KEY: !Ref GooglePlacesApiKey
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        AGENT_ENABLED: !Ref AgentEnabled
+        AGENT_TIMEOUT_S: "20"
+        ENABLE_DEADMAN_TEST: !Ref EnableDeadmanTest
+        ADMIN_KEY: !Ref AdminKey
+        HEARTBEAT_INTERVAL_S: !Ref HeartbeatIntervalSeconds
+        HEARTBEAT_EXPIRY_S: !Ref HeartbeatExpirySeconds
+        MONITOR_INTERVAL_MIN: !Ref MonitorIntervalMinutes
+        ALERT_COOLDOWN_MINUTES: !Ref AlertCooldownMinutes
+        REPORT_FRESHNESS_MINUTES: !Ref ReportFreshnessMinutes
+        LOG_LEVEL: INFO
+
+Resources:
+  # ------------------------------------------------------------------ DynamoDB
+  FogReportsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "FogLine-FogReports-${Stage}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: report_id, AttributeType: S}
+        - {AttributeName: segment_id, AttributeType: S}
+        - {AttributeName: stop_id, AttributeType: S}
+        - {AttributeName: received_epoch, AttributeType: N}
+      KeySchema:
+        - {AttributeName: report_id, KeyType: HASH}
+      GlobalSecondaryIndexes:
+        - IndexName: BySegment
+          KeySchema:
+            - {AttributeName: segment_id, KeyType: HASH}
+            - {AttributeName: received_epoch, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+        - IndexName: ByStop
+          KeySchema:
+            - {AttributeName: stop_id, KeyType: HASH}
+            - {AttributeName: received_epoch, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+      TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
+      SSESpecification: {SSEEnabled: true}
+
+  ActiveTripsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "FogLine-ActiveTrips-${Stage}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: trip_id, AttributeType: S}
+        - {AttributeName: monitor_key, AttributeType: S}
+        - {AttributeName: last_heartbeat_epoch, AttributeType: N}
+      KeySchema:
+        - {AttributeName: trip_id, KeyType: HASH}
+      GlobalSecondaryIndexes:
+        - IndexName: MonitorIndex
+          KeySchema:
+            - {AttributeName: monitor_key, KeyType: HASH}
+            - {AttributeName: last_heartbeat_epoch, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+      TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
+      SSESpecification: {SSEEnabled: true}
+
+  TripAlertsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "FogLine-TripAlerts-${Stage}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: trip_id, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: trip_id, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
+      SSESpecification: {SSEEnabled: true}
+
+  # ------------------------------------------------------------------ SNS
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "FogLine-FamilyAlerts-${Stage}"
+      DisplayName: FogLine
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ------------------------------------------------------------------ Logs
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/FogLine-Api-${Stage}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  DeadmanLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/FogLine-DeadmanChecker-${Stage}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  HttpApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/apigateway/FogLine-HttpApi-${Stage}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ------------------------------------------------------------------ API Gateway (HTTP API)
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref Stage
+      # CORS is enforced by the FastAPI app (single source of truth), not here.
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+      AccessLogSettings:
+        DestinationArn: !GetAtt HttpApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","method":"$context.httpMethod","route":"$context.routeKey","status":"$context.status","latency":"$context.responseLatency"}'
+
+  # ------------------------------------------------------------------ Lambda: API
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "FogLine-Api-${Stage}"
+      CodeUri: ../backend/
+      Handler: app.lambda_handler.handler
+      Description: FogLine FastAPI app (Mangum) including the Strands agent
+      LoggingConfig:
+        LogGroup: !Ref ApiLogGroup
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: FogReportsRW
+              Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:Query]
+              Resource:
+                - !GetAtt FogReportsTable.Arn
+                - !Sub "${FogReportsTable.Arn}/index/*"
+            - Sid: TripsRW
+              Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt ActiveTripsTable.Arn
+            - Sid: AlertsRW
+              Effect: Allow
+              # transactions require the underlying item-level permissions
+              Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem]
+              Resource: !GetAtt TripAlertsTable.Arn
+            - Sid: SnsPublishSubscribe
+              Effect: Allow
+              Action: [sns:Publish, sns:Subscribe]
+              Resource: !Ref AlertTopic
+            - Sid: BedrockInvoke
+              Effect: Allow
+              Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+              Resource:
+                - "arn:aws:bedrock:*::foundation-model/*"
+                - !Sub "arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*"
+      Events:
+        Health:      {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Path: /health, Method: GET}}
+        Segments:    {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Path: /api/segments, Method: GET}}
+        Assist:      {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Path: /api/assist, Method: POST}}
+        Weather:     {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Path: /api/weather, Method: GET}}
+        Stops:       {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Path: /api/stops, Method: GET}}
+        Report:      {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Path: /api/report, Method: POST}}
+        Heartbeat:   {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Path: /api/heartbeat, Method: POST}}
+        StartTrip:   {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Path: /api/trips, Method: POST}}
+        GetTrip:     {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Path: '/api/trips/{trip_id}', Method: GET}}
+        EndTrip:     {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Path: '/api/trips/{trip_id}/end', Method: POST}}
+        DeadmanTest: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Path: /api/deadman-test, Method: POST}}
+        Preflight:   {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Path: '/{proxy+}', Method: OPTIONS}}
+
+  # ------------------------------------------------------------------ Lambda: dead-man's switch
+  DeadmanFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "FogLine-DeadmanChecker-${Stage}"
+      CodeUri: ../backend/
+      Handler: app.deadman.handler.lambda_handler
+      Description: Scheduled checker for expired traveler heartbeats
+      MemorySize: 512
+      Timeout: 60
+      ReservedConcurrentExecutions: 1   # one checker at a time; the DB layer is still duplicate-safe
+      LoggingConfig:
+        LogGroup: !Ref DeadmanLogGroup
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: TripsReadUpdateQuery
+              Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:Query]
+              Resource:
+                - !GetAtt ActiveTripsTable.Arn
+                - !Sub "${ActiveTripsTable.Arn}/index/MonitorIndex"
+            - Sid: AlertsRW
+              Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem]
+              Resource: !GetAtt TripAlertsTable.Arn
+            - Sid: SnsPublish
+              Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref AlertTopic
+      Events:
+        Schedule:
+          Type: Schedule
+          Properties:
+            Description: FogLine dead-man's switch heartbeat check
+            Schedule: !If [OneMinuteSchedule, "rate(1 minute)", !Sub "rate(${MonitorIntervalMinutes} minutes)"]
+            Enabled: true
+
+  # ------------------------------------------------------------------ CloudWatch alarms (no actions attached)
+  DeadmanErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "FogLine-DeadmanChecker-Errors-${Stage}"
+      AlarmDescription: The dead-man's switch checker is failing; missing heartbeats may go unnoticed.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref DeadmanFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  ApiErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "FogLine-Api-Errors-${Stage}"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref ApiFunction}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  SnsFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "FogLine-SNS-DeliveryFailures-${Stage}"
+      Namespace: AWS/SNS
+      MetricName: NumberOfNotificationsFailed
+      Dimensions: [{Name: TopicName, Value: !GetAtt AlertTopic.TopicName}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base URL for VITE_API_BASE_URL (no trailing slash)
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}"
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  FogReportsTableName:
+    Value: !Ref FogReportsTable
+  ActiveTripsTableName:
+    Value: !Ref ActiveTripsTable
+  TripAlertsTableName:
+    Value: !Ref TripAlertsTable
+  ApiFunctionName:
+    Value: !Ref ApiFunction
+  DeadmanFunctionName:
+    Value: !Ref DeadmanFunction
